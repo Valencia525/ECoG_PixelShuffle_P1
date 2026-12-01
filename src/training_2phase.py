@@ -28,14 +28,18 @@ def set_deterministic(seed: int, deterministic: bool = True) -> None:
 
 def configure_a100_runtime(cfg: dict[str, Any], device: torch.device) -> dict[str, Any]:
     rt = cfg["runtime"]
-    info = {"device": str(device), "gpu_name": "cpu", "allow_tf32": False, "amp_bf16": False}
+    info = {"device": str(device), "gpu_name": "cpu", "allow_tf32": False, "amp_dtype": None}
     if device.type == "cuda":
         gpu_name = torch.cuda.get_device_name(0)
+        major, _ = torch.cuda.get_device_capability(0)
         torch.backends.cuda.matmul.allow_tf32 = bool(rt["allow_tf32"])
         torch.backends.cudnn.allow_tf32 = bool(rt["allow_tf32"])
         info["gpu_name"] = gpu_name
         info["allow_tf32"] = bool(rt["allow_tf32"])
-        info["amp_bf16"] = bool(rt["use_amp_bf16"] and torch.cuda.is_bf16_supported())
+        if rt["use_amp_bf16"] and major >= 8 and torch.cuda.is_bf16_supported():
+            info["amp_dtype"] = torch.bfloat16
+        elif rt["use_amp_bf16"] and major >= 7:
+            info["amp_dtype"] = torch.float16
     return info
 
 
@@ -83,7 +87,7 @@ def _iter_train_batches(
 @torch.no_grad()
 def predict_windows(
     model: nn.Module, X_block: torch.Tensor, starts: np.ndarray,
-    window: int, batch_size: int = 128, amp_bf16: bool = False,
+    window: int, batch_size: int = 128, amp_dtype: torch.dtype | None = None,
 ) -> np.ndarray:
     model.eval()
     preds = []
@@ -91,7 +95,7 @@ def predict_windows(
     for pos in range(0, len(starts), batch_size):
         st_chunk = torch.as_tensor(starts[pos:pos + batch_size], dtype=torch.long, device=X_block.device)
         xb = X_block[:, st_chunk[:, None] + offsets[None, :]].permute(1, 0, 2)
-        with torch.amp.autocast(device_type=X_block.device.type, dtype=torch.bfloat16, enabled=amp_bf16):
+        with torch.amp.autocast(device_type=X_block.device.type, dtype=amp_dtype, enabled=(amp_dtype is not None)):
             yb = model(xb)
         preds.append(yb.float().cpu().numpy())
     return np.concatenate(preds, axis=0)
@@ -100,11 +104,11 @@ def predict_windows(
 @torch.no_grad()
 def evaluate_fold_validation(
     model: nn.Module, fold_data: P1FoldData, X_dev: torch.Tensor, Y_dev: torch.Tensor,
-    cfg: dict[str, Any], amp_bf16: bool = False,
+    cfg: dict[str, Any], amp_dtype: torch.dtype | None = None,
 ) -> tuple[float, dict[str, Any], np.ndarray]:
     assert fold_data.val_block is not None and fold_data.val_starts is not None
     val_b, starts = fold_data.val_block, fold_data.val_starts
-    win_preds = predict_windows(model, X_dev[val_b], starts, fold_data.window, cfg["training"]["batch_size"], amp_bf16)
+    win_preds = predict_windows(model, X_dev[val_b], starts, fold_data.window, cfg["training"]["batch_size"], amp_dtype)
 
     offsets = torch.arange(fold_data.window, device=Y_dev.device)
     st_t = torch.as_tensor(starts, dtype=torch.long, device=Y_dev.device)
@@ -127,30 +131,66 @@ def evaluate_fold_validation(
 
 def _run_epoch_train(
     model: nn.Module, optimizer: torch.optim.Optimizer, X_dev: torch.Tensor, Y_dev: torch.Tensor,
-    fold_data: P1FoldData, cfg: dict[str, Any], rng: np.random.Generator, amp_bf16: bool,
-) -> tuple[float, dict[str, Any]]:
+    fold_data: P1FoldData, cfg: dict[str, Any], rng: np.random.Generator,
+    amp_dtype: torch.dtype | None, scaler: torch.amp.GradScaler | None = None,
+) -> tuple[float, dict[str, float]]:
+    """Entrena 1 época y calcula MSE, Pearson y CCC en GPU sin copiar tensores gigantes a CPU."""
     model.train()
     tr_cfg, lcfg = cfg["training"], cfg["training"]["loss"]
     total_loss, n_batches = 0.0, 0
-    all_preds, all_trues = [], []
+
+    y_min_t = torch.as_tensor(fold_data.y_min, dtype=torch.float64, device=X_dev.device)[:, None]
+    y_scale_t = torch.as_tensor(fold_data.y_scale, dtype=torch.float64, device=X_dev.device)[:, None]
+    sum_t = torch.zeros(5, dtype=torch.float64, device=X_dev.device)
+    sum_p = torch.zeros(5, dtype=torch.float64, device=X_dev.device)
+    sum_tt = torch.zeros(5, dtype=torch.float64, device=X_dev.device)
+    sum_pp = torch.zeros(5, dtype=torch.float64, device=X_dev.device)
+    sum_tp = torch.zeros(5, dtype=torch.float64, device=X_dev.device)
+    sum_sq_err = torch.zeros(5, dtype=torch.float64, device=X_dev.device)
+    n_elems = 0
 
     for xb, yb in _iter_train_batches(X_dev, Y_dev, fold_data.train_index, tr_cfg["batch_size"], fold_data.window, rng, tr_cfg["drop_last"]):
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type=X_dev.device.type, dtype=torch.bfloat16, enabled=amp_bf16):
+        with torch.amp.autocast(device_type=X_dev.device.type, dtype=amp_dtype, enabled=(amp_dtype is not None)):
             pred = model(xb)
             loss, _, _ = mse_cosine_loss(pred, yb, lcfg["mse_weight"], lcfg["cosine_weight"], lcfg["cosine_eps"])
-        loss.backward()
-        optimizer.step()
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
 
         total_loss += float(loss.item())
         n_batches += 1
-        all_preds.append(pred.detach().float().cpu().numpy().reshape(pred.shape[0], 5, -1))
-        all_trues.append(yb.detach().float().cpu().numpy().reshape(yb.shape[0], 5, -1))
 
-    p_orig = fold_data.inverse_y(np.concatenate([a.transpose(1, 0, 2).reshape(5, -1) for a in all_preds], axis=1))
-    t_orig = fold_data.inverse_y(np.concatenate([a.transpose(1, 0, 2).reshape(5, -1) for a in all_trues], axis=1))
-    tr_metrics = compute_trajectory_metrics(t_orig, p_orig, cfg["data"]["fingers"], cfg["data"]["bci4_official_fingers"])
-    return total_loss / max(1, n_batches), tr_metrics
+        with torch.no_grad():
+            p_orig = (pred.detach().to(torch.float64).permute(1, 0, 2).reshape(5, -1) - y_min_t) / y_scale_t
+            t_orig = (yb.detach().to(torch.float64).permute(1, 0, 2).reshape(5, -1) - y_min_t) / y_scale_t
+            sum_p += p_orig.sum(dim=1)
+            sum_t += t_orig.sum(dim=1)
+            sum_pp += (p_orig * p_orig).sum(dim=1)
+            sum_tt += (t_orig * t_orig).sum(dim=1)
+            sum_tp += (t_orig * p_orig).sum(dim=1)
+            diff = t_orig - p_orig
+            sum_sq_err += (diff * diff).sum(dim=1)
+            n_elems += p_orig.shape[1]
+
+    n_f = float(max(1, n_elems))
+    mp, mt = sum_p / n_f, sum_t / n_f
+    vp = torch.clamp(sum_pp / n_f - mp * mp, min=1e-15)
+    vt = torch.clamp(sum_tt / n_f - mt * mt, min=1e-15)
+    cov = sum_tp / n_f - mt * mp
+    pearson_ch = cov / torch.sqrt(vt * vp)
+    ccc_ch = (2.0 * cov) / torch.clamp(vt + vp + (mt - mp) ** 2, min=1e-15)
+    mse_ch = sum_sq_err / n_f
+
+    return total_loss / max(1, n_batches), {
+        "pearson_macro": float(pearson_ch.mean().item()),
+        "ccc_macro": float(ccc_ch.mean().item()),
+        "mse_macro": float(mse_ch.mean().item()),
+    }
 
 
 def train_two_phase_fold(
@@ -158,7 +198,8 @@ def train_two_phase_fold(
 ) -> dict[str, Any]:
     set_deterministic(seed, cfg["runtime"]["deterministic"])
     rt_info = configure_a100_runtime(cfg, device)
-    amp_bf16 = bool(rt_info["amp_bf16"])
+    amp_dtype = rt_info["amp_dtype"]
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16 and device.type == "cuda"))
 
     hp = cfg["subject_hyperparams"][fold_data.subject]
     model = build_a5_pixelshuffle(fold_data.n_channels * fold_data.n_freqs, hp["base_filters"], cfg).to(device)
@@ -184,8 +225,8 @@ def train_two_phase_fold(
         stop_reason = "max_epochs"
         for ep in range(1, max_ep + 1):
             t0 = time.perf_counter()
-            tr_loss, tr_m = _run_epoch_train(model, optimizer, X_dev, Y_dev, fold_data, cfg, rng, amp_bf16)
-            val_loss, val_m, _ = evaluate_fold_validation(model, fold_data, X_dev, Y_dev, cfg, amp_bf16)
+            tr_loss, tr_m = _run_epoch_train(model, optimizer, X_dev, Y_dev, fold_data, cfg, rng, amp_dtype, scaler)
+            val_loss, val_m, _ = evaluate_fold_validation(model, fold_data, X_dev, Y_dev, cfg, amp_dtype)
             dt = time.perf_counter() - t0
 
             val_pearson = float(val_m["pearson_macro"] or 0.0)
@@ -206,6 +247,13 @@ def train_two_phase_fold(
                 "overtraining_alert": bool(mse_rose or ccc_dropped),
                 "is_best_in_phase": is_best, "epoch_seconds": dt,
             })
+            if ep == 1 or ep % 5 == 0 or is_best or should_stop:
+                print(
+                    f"[{fold_data.subject} {fold_data.fold} F{phase_id}] ep {ep}/{max_ep} | "
+                    f"tr_loss={tr_loss:.4f} | val_r={val_pearson:.4f} (best={es.best_score:.4f}) | "
+                    f"val_ccc={val_ccc:.4f} | {dt:.1f}s",
+                    flush=True,
+                )
             if should_stop:
                 stop_reason = "patience_exhausted"
                 break
@@ -216,7 +264,7 @@ def train_two_phase_fold(
     es1, stop1 = _run_phase(1, lr_base, p1["max_epochs"], p1["min_epochs"], p1["patience"], p1["min_delta"])
     p2 = tr_cfg["phase2"]
     es2, stop2 = _run_phase(2, lr_base / float(p2["lr_divisor"]), p2["max_epochs"], 0, p2["patience"], p2["min_delta"])
-    _, final_val_m, final_val_pred = evaluate_fold_validation(model, fold_data, X_dev, Y_dev, cfg, amp_bf16)
+    _, final_val_m, final_val_pred = evaluate_fold_validation(model, fold_data, X_dev, Y_dev, cfg, amp_dtype)
 
     return {
         "model": model, "history": history,
@@ -231,7 +279,8 @@ def train_fixed_two_phase_full(
 ) -> dict[str, Any]:
     set_deterministic(seed, cfg["runtime"]["deterministic"])
     rt_info = configure_a100_runtime(cfg, device)
-    amp_bf16 = bool(rt_info["amp_bf16"])
+    amp_dtype = rt_info["amp_dtype"]
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16 and device.type == "cuda"))
 
     hp = cfg["subject_hyperparams"][fold_data.subject]
     model = build_a5_pixelshuffle(fold_data.n_channels * fold_data.n_freqs, hp["base_filters"], cfg).to(device)
@@ -253,13 +302,20 @@ def train_fixed_two_phase_full(
             pg["lr"] = lr_val
         for ep in range(1, n_ep + 1):
             t0 = time.perf_counter()
-            tr_loss, tr_m = _run_epoch_train(model, optimizer, X_dev, Y_dev, fold_data, cfg, rng, amp_bf16)
+            tr_loss, tr_m = _run_epoch_train(model, optimizer, X_dev, Y_dev, fold_data, cfg, rng, amp_dtype, scaler)
+            dt = time.perf_counter() - t0
             history.append({
                 "phase": phase_id, "epoch": ep, "lr": lr_val,
                 "train_loss": tr_loss, "train_pearson": tr_m["pearson_macro"],
                 "train_ccc": tr_m["ccc_macro"], "train_mse": tr_m["mse_macro"],
-                "epoch_seconds": time.perf_counter() - t0,
+                "epoch_seconds": dt,
             })
+            if ep == 1 or ep % 5 == 0 or ep == n_ep:
+                print(
+                    f"[{fold_data.subject} FULL s{seed} F{phase_id}] ep {ep}/{n_ep} | "
+                    f"tr_loss={tr_loss:.4f} | tr_r={tr_m['pearson_macro']:.4f} | {dt:.1f}s",
+                    flush=True,
+                )
 
     return {"model": model, "history": history, "runtime_info": rt_info}
 

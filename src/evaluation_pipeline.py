@@ -47,6 +47,11 @@ def run_cv_for_subject(
     subject: str, cfg: dict[str, Any], drive_root: str | Path | None = None, seed_base: int | None = None,
 ) -> dict[str, Any]:
     folders = resolve_output_folders(cfg, drive_root)
+    cv_summary_drive = folders["metrics_csv"] / f"cv_summary_{subject}.json"
+    if cv_summary_drive.exists():
+        print(f"[{subject}] CV ya completada en Drive, cargando resumen.", flush=True)
+        return json.loads(cv_summary_drive.read_text(encoding="utf-8"))
+
     comp_dir, _ = resolve_data_dirs(cfg)
     device = resolve_device(cfg["preprocessing_p1"]["device"])
     bank = build_filter_bank_p1(cfg)
@@ -82,7 +87,9 @@ def run_cv_for_subject(
         "median_epochs_phase2": int(np.median(p2_epochs)),
         "folds": fold_summaries,
     }
-    (folders["resultados_pc"] / f"cv_summary_{subject}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    for out_dir in (folders["metrics_csv"], folders["resultados_pc"]):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"cv_summary_{subject}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
 
@@ -99,7 +106,8 @@ def run_final_test_for_subject(
     test_seg = prepare_p1_test_segment(test_raw["ecog"], test_raw["glove"], full_fold, cfg, bank=bank, device=device)
 
     X_test_t = torch.as_tensor(test_seg.X, dtype=torch.float32, device=device)
-    amp_bf16 = bool(cfg["runtime"]["use_amp_bf16"] and device.type == "cuda" and torch.cuda.is_bf16_supported())
+    from .training_2phase import configure_a100_runtime
+    amp_dtype = configure_a100_runtime(cfg, device)["amp_dtype"]
 
     results, pruning_entries = [], []
     for seed_base in cfg["evaluation"]["seed_bases"]:
@@ -108,7 +116,7 @@ def run_final_test_for_subject(
         tr_res = train_fixed_two_phase_full(full_fold, cfg, seed=seed, epochs_p1=epochs_p1, epochs_p2=epochs_p2, device=device)
         model = tr_res["model"]
 
-        win_preds = predict_windows(model, X_test_t, test_seg.starts, full_fold.window, cfg["training"]["batch_size"], amp_bf16)
+        win_preds = predict_windows(model, X_test_t, test_seg.starts, full_fold.window, cfg["training"]["batch_size"], amp_dtype)
         y_pred_orig = full_fold.inverse_y(overlap_add(win_preds, test_seg.starts, test_seg.lo, test_seg.hi))
         m = compute_trajectory_metrics(test_seg.y_true, y_pred_orig, cfg["data"]["fingers"], cfg["data"]["bci4_official_fingers"])
 
