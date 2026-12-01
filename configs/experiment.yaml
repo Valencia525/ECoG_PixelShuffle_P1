@@ -1,0 +1,118 @@
+# Configuración única: ECoG_PixelShuffle_P1 (P1 sin CMR + A5-PixelShuffle)
+
+experiment:
+  name: "ecog_pixelshuffle_p1"
+  version: "1.0.0"
+
+cloud:
+  google_account: "colab-drive-user"
+  drive_root: "/content/drive/MyDrive/ECoG_PixelShuffle_P1"
+  folders:
+    raw_data: "00_raw_data"
+    preprocessed_p1: "01_preprocessed_P1"
+    checkpoints_orig: "02_checkpoints_originales"
+    pruned_models: "03_modelos_podados"
+    metrics_csv: "04_metricas_csv"
+    figures_300dpi: "05_graficas_300dpi"
+
+local:
+  resultados_pc: "resultados_pc"
+
+data:
+  local_comp_dir: "../data/BCICIV_4_mat"
+  local_labels_dir: "../data/true_labels"
+  comp_pattern: "sub{n}_comp.mat"
+  labels_pattern: "sub{n}_testlabels.mat"
+  fs_ecog: 1000
+  n_samples_dev: 400000          # 400 s desarrollo (train_data / train_dg)
+  n_samples_test: 200000         # 200 s test oficial (test_data / test_dg)
+  glove_hold_rows: 40            # 25 Hz con retención de orden cero
+  fingers: ["thumb", "index", "middle", "ring", "little"]
+  fingers_es: ["Pulgar", "Índice", "Medio", "Anular", "Meñique"]
+  bci4_official_fingers: ["thumb", "index", "middle", "little"]  # Sin 4.º dedo (anular)
+  subjects:
+    S1: {file_index: 1, n_channels_raw: 62, excluded: [54], n_channels_used: 61}
+    S2: {file_index: 2, n_channels_raw: 48, excluded: [20, 37], n_channels_used: 46}
+    S3: {file_index: 3, n_channels_raw: 64, excluded: [49], n_channels_used: 63}
+
+folds:
+  names: ["B1", "B2", "B3", "B4", "B5"]
+  block_seconds: 80
+
+cleaning:
+  clip_k: 25.0                   # mediana ± 25 * (1.4826 * MAD)
+  mad_scale: 1.4826
+  mad_floor: 1.0e-6
+
+preprocessing_p1:
+  name: "P1"
+  use_cmr: false                 # P1: sin Referencia Común a la Mediana (CMR)
+  std_floor: 1.0e-6
+  bandpass: {l_freq: 40.0, h_freq: 200.0, l_trans_bandwidth: 10.0, h_trans_bandwidth: 20.0, n_taps: 331}
+  notch: {freqs: [60.0, 120.0, 180.0], width_divisor: 200.0, trans_bandwidth_per_side: 2.0, n_taps: 1651}
+  morlet: {n_freqs: 40, f_min: 40.0, f_max: 200.0, n_cycles: 7.0, zero_mean: true}
+  antialias: {pass_hz: 35.0, stop_hz: 50.0, attenuation_db: 60.0, n_taps: 243}
+  fs_features: 100
+  edge_columns: 125              # Descarte ±125 muestras por extremo de bloque
+  delay_ms: 20                   # Compensación retardo motor tau = 20 ms (2 cols a 100 Hz)
+  purge_columns: 256             # Purga temporal estricta de 256 muestras (2.56 s)
+  window: 256
+  train_stride: 1
+  val_stride: 64
+  robust_quantile_range: [10.0, 90.0]
+  device: "auto"
+
+architecture:
+  name: "A5-PixelShuffle"
+  encoder_levels: 5              # 256 -> 128 -> 64 -> 32 -> 16 -> 8
+  channel_multipliers: [1, 2, 4, 8, 8]   # f -> 2f -> 4f -> 8f -> 8f
+  encoder_kernels: [5, 5, 7, 7, 7]
+  encoder_dilations: [1, 2, 3, 1, 2]     # patrón serrucho d in {1, 2, 3}
+  decoder_kernels: [7, 7, 7, 5, 5]
+  decoder_dilations: [1, 1, 1, 1, 1]
+  normalization: "layer"
+  dropout: 0.1
+  upsample: "pixelshuffle_depthwise"
+  decoder_order: "upsample_concat_conv"
+
+subject_hyperparams:             # Valores exactos de TPE (sin Optuna)
+  S1: {base_filters: 64, lr_base: 1.38e-4, weight_decay: 2.60e-7, ref_tpe_cv_pearson: 0.6929, ref_tpe_median_epoch: 21}
+  S2: {base_filters: 96, lr_base: 5.16e-5, weight_decay: 9.43e-7, ref_tpe_cv_pearson: 0.6785, ref_tpe_median_epoch: 32}
+  S3: {base_filters: 64, lr_base: 5.10e-5, weight_decay: 2.39e-6, ref_tpe_cv_pearson: 0.8402, ref_tpe_median_epoch: 28}
+
+training:
+  optimizer: "AdamW"
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  batch_size: 128                # Optimizado para NVIDIA A100
+  drop_last: true
+  loss:                          # Idéntica a TPE_ECoG: 0.5*MSE + 0.5*(1 - cos)
+    mse_weight: 0.5
+    cosine_weight: 0.5
+    cosine_eps: 1.0e-8
+  phase1:
+    min_epochs: 15
+    patience: 10
+    max_epochs: 50
+    min_delta: 0.0
+  phase2:
+    lr_divisor: 10.0
+    patience: 6
+    max_epochs: 30
+    min_delta: 0.0
+
+evaluation:
+  reference_seed_base: 3042
+  seed_bases: [3042, 4042, 5042]
+
+runtime:
+  target_gpu: "A100"
+  allow_tf32: true
+  use_amp_bf16: true
+  deterministic: true
+
+thesis_baseline_p0_a5:           # Comparación bibliográfica exclusiva
+  label: "P0 + A5 (Tesis)"
+  pearson_macro: 0.6669
+  ccc_macro: 0.5759
+  mse_macro: 0.6257

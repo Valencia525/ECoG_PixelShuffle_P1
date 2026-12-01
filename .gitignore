@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+resultados_pc/
+00_raw_data/
+01_preprocessed_P1/
+02_checkpoints_originales/
+03_modelos_podados/
+04_metricas_csv/
+05_graficas_300dpi/
+*.mat
+*.npz
+*.pt
