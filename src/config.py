@@ -116,11 +116,17 @@ def resolve_data_dirs(
 
 
 def resolve_output_folders(cfg: dict[str, Any], drive_root: str | Path | None = None) -> dict[str, Path]:
-    """Devuelve rutas estructuradas en Drive (o raíz indicada) más resultados_pc/ en local."""
-    base = Path(drive_root) if drive_root is not None else Path(cfg["cloud"]["drive_root"])
-    folders = {key: base / rel for key, rel in cfg["cloud"]["folders"].items()}
+    """Devuelve rutas en Drive (si está montado en Colab) o directamente en resultados_pc/ en local."""
     project_root = Path(cfg["_derived"]["project_root"])
-    folders["resultados_pc"] = project_root / cfg["local"]["resultados_pc"]
+    resultados_pc = project_root / cfg["local"]["resultados_pc"]
+    if drive_root is not None:
+        base = Path(drive_root)
+    elif Path("/content/drive/MyDrive").exists():
+        base = Path(cfg["cloud"]["drive_root"])
+    else:
+        base = resultados_pc
+    folders = {key: base / rel for key, rel in cfg["cloud"]["folders"].items()}
+    folders["resultados_pc"] = resultados_pc
     return folders
 
 
